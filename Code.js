@@ -122,6 +122,13 @@ function processSheetSync(config) {
   const outputIds = rawValues.map(row => [row[map.eventId]]);
   const outputLinks = map.eventLink !== null ? rawValues.map(row => [row[map.eventLink]]) : [];
 
+  // ★ 添付ファイルスキャン対象のカラムを統合 (Attachments + Title + Description)
+  const attachmentTargetCols = new Set([
+    ...map.attachments, 
+    map.title,
+    ...map.description
+  ].filter(idx => idx !== null && idx !== undefined)); // null除去
+
   let createdCount = 0;
   let updatedCount = 0;
   let hasChanges = false;
@@ -129,25 +136,19 @@ function processSheetSync(config) {
   for (let i = 0; i < rawValues.length; i++) {
     const rowRaw = rawValues[i];
     
-    // --- データの抽出 ---
+    // --- 必須チェック ---
     const title = rowRaw[map.title];
     const currentId = rowRaw[map.eventId];
     
-    // --- スキップ判定 ---
-    // A. タイトル無し
     if (!title) continue;
 
-    // B. Syncフラグ判定 (カラムがある場合のみ)
+    // --- Syncフラグ ---
     if (map.sync !== null) {
       const syncVal = rowRaw[map.sync];
-      if (syncVal !== true && String(syncVal).toUpperCase() !== 'TRUE') {
-        continue;
-      }
+      if (syncVal !== true && String(syncVal).toUpperCase() !== 'TRUE') continue;
     }
 
-    // --- 日時ロジックの決定 ---
-    // StartDateとEndDateがあり、かつ値が入っている場合は「時間指定」
-    // それ以外でDateが入っている場合は「終日」
+    // --- 日時決定 ---
     const startDateVal = map.startDate !== null ? rowRaw[map.startDate] : null;
     const endDateVal = map.endDate !== null ? rowRaw[map.endDate] : null;
     const dateVal = map.date !== null ? rowRaw[map.date] : null;
@@ -161,34 +162,29 @@ function processSheetSync(config) {
       eventStart = new Date(startDateVal);
       eventEnd = new Date(endDateVal);
     } else if (isValidDate(dateVal)) {
-      useTimeEvent = false; // 終日
+      useTimeEvent = false;
       eventStart = new Date(dateVal);
     } else {
-      // 日付情報なし → スキップ
-      continue;
+      continue; // 日付なしスキップ
     }
 
     try {
-      // --- Description生成 ---
+      // --- Description ---
       const description = buildDescription(displayValues[i], humanHeaderValues, map.description, config.sheetName);
       
-      // --- Location & Guests ---
       const location = map.location !== null ? String(rowRaw[map.location]) : "";
       const guests = map.attendees !== null ? String(rowRaw[map.attendees]) : "";
 
-      // --- イベント操作 ---
       let event = null;
       let isNew = false;
       let eventIdToSave = currentId;
 
-      // 既存イベント取得
       if (currentId) {
         try { event = calendarApp.getEventById(currentId); } catch(e) {}
       }
 
-      // 新規作成 or 更新
+      // --- イベント作成/更新 ---
       if (event) {
-        // === Update ===
         event.setTitle(title);
         event.setDescription(description);
         event.setLocation(location);
@@ -199,63 +195,48 @@ function processSheetSync(config) {
           event.setAllDayDate(eventStart);
         }
 
-        // ゲストの更新 (差分更新は複雑なため、追加のみ行う簡易実装)
         if (guests) {
           guests.split(',').forEach(email => {
             const e = email.trim();
             if (e) event.addGuest(e);
           });
         }
-        
         updatedCount++;
-
       } else {
-        // === Create ===
-        const options = {
-          description: description,
-          location: location,
-          guests: guests
-        };
-
+        const options = { description: description, location: location, guests: guests };
         if (useTimeEvent) {
           event = calendarApp.createEvent(title, eventStart, eventEnd, options);
         } else {
           event = calendarApp.createAllDayEvent(title, eventStart, options);
         }
-        
-        event.resetRemindersToDefault(); // 通知設定をカレンダーのデフォルトに
+        event.resetRemindersToDefault();
         eventIdToSave = event.getId();
         createdCount++;
         isNew = true;
       }
 
-      // --- Attachments (Advanced API) ---
-      if (map.attachments && map.attachments.length > 0) {
-        const attachments = extractAttachments(rowRaw, richValues[i], map.attachments);
-        if (attachments.length > 0) {
-          updateEventAttachments(config.calendarId, eventIdToSave, attachments);
-        }
+      // --- Attachments (強化版) ---
+      // Title, Description, Attachments 列すべてからリンクを抽出
+      const attachments = extractAttachments(rowRaw, richValues[i], Array.from(attachmentTargetCols));
+      
+      if (attachments.length > 0) {
+        updateEventAttachments(config.calendarId, eventIdToSave, attachments);
       }
 
-      // --- IDとリンクの保存 ---
+      // --- ID保存 ---
       if (isNew || eventIdToSave !== currentId) {
         outputIds[i][0] = eventIdToSave;
         
         if (map.eventLink !== null) {
           const apiEventId = eventIdToSave.replace('@google.com', '');
           try {
-            // イベント作成直後は反映に数msかかる場合があるためsleepしないが、取得エラー時はcatchする
             const apiEvent = Calendar.Events.get(config.calendarId, apiEventId);
-            const officialUrl = apiEvent.htmlLink;
-            
             const richLink = SpreadsheetApp.newRichTextValue()
               .setText("🔗カレンダー")
-              .setLinkUrl(officialUrl)
+              .setLinkUrl(apiEvent.htmlLink)
               .build();
             outputLinks[i][0] = richLink;
-          } catch (e) {
-            console.warn(`Link fetch failed row ${i+3}: ${e.message}`);
-          }
+          } catch (e) { /* ignore */ }
         }
         hasChanges = true;
       }
@@ -265,7 +246,6 @@ function processSheetSync(config) {
     }
   }
 
-  // 3. 書き戻し実行
   if (hasChanges) {
     sheet.getRange(3, map.eventId + 1, rawValues.length, 1).setValues(outputIds);
     if (map.eventLink !== null && outputLinks.length > 0) {
@@ -282,28 +262,16 @@ function processSheetSync(config) {
 // 🛠 ヘルパー関数群
 // =================================================================
 
-/**
- * 1行目のキーワードを解析してカラムインデックス(0始まり)のマッピングを生成
- */
 function parseHeaderMapping(headerRow) {
   const map = {
-    title: null,
-    date: null,
-    startDate: null,
-    endDate: null,
-    sync: null,
-    eventId: null,
-    eventLink: null,
-    location: null,
-    attendees: null,
-    description: [], // 配列
-    attachments: []  // 配列
+    title: null, date: null, startDate: null, endDate: null, sync: null,
+    eventId: null, eventLink: null, location: null, attendees: null,
+    description: [], attachments: []
   };
 
   headerRow.forEach((cell, index) => {
     if (!cell) return;
     const key = String(cell).trim().toUpperCase();
-
     switch (key) {
       case 'TITLE': map.title = index; break;
       case 'DATE': map.date = index; break;
@@ -318,91 +286,83 @@ function parseHeaderMapping(headerRow) {
       case 'ATTACHMENTS': map.attachments.push(index); break;
     }
   });
-
   return map;
 }
 
-/**
- * 必須カラムが存在するかチェック
- */
 function validateMapping(map, sheetName) {
-  const missing = [];
-  if (map.title === null) missing.push('Title');
-  if (map.eventId === null) missing.push('EventId');
-  // Date系はいずれかがあればOKだが、ここでは簡易チェック
-  if (map.date === null && map.startDate === null) missing.push('Date or StartDate');
-
-  if (missing.length > 0) {
-    const msg = `シート[${sheetName}]の設定エラー: 1行目に以下の必須キーワードが見つかりません: ${missing.join(', ')}`;
-    throw new Error(msg);
+  if (map.title === null || map.eventId === null) {
+    throw new Error(`シート[${sheetName}]: 必須ヘッダー(Title, EventId)が不足しています。`);
   }
 }
 
-/**
- * 日付オブジェクトとして有効かチェック
- */
 function isValidDate(d) {
-  if (d instanceof Date && !isNaN(d.getTime())) return true;
-  return false;
+  return d instanceof Date && !isNaN(d.getTime());
 }
 
-/**
- * Descriptionのテキスト生成
- */
 function buildDescription(displayRow, humanHeaders, colIndexes, sheetName) {
   if (!colIndexes || colIndexes.length === 0) return `(From ${sheetName})`;
-
   let lines = [];
   colIndexes.forEach(idx => {
     const label = humanHeaders[idx] || `Col${idx + 1}`;
     const value = displayRow[idx];
-    if (value && value !== '') {
-      lines.push(`【${label}】\n${value}`);
-    }
+    if (value && value !== '') lines.push(`【${label}】\n${value}`);
   });
   lines.push(`\n------------------\n(Source: ${sheetName})`);
   return lines.join('\n');
 }
 
 /**
- * 添付ファイルの抽出
+ * 強化された添付ファイル抽出関数
+ * getRuns() を使用して、セル内の一部分だけのリンクやスマートチップを検出します。
  */
 function extractAttachments(rawRow, richRow, colIndexes) {
   const attachments = [];
-  const processedUrls = new Set();
+  const processedUrls = new Set(); // 重複URL防止用
 
   colIndexes.forEach(idx => {
+    if (idx < 0) return;
+
     const richCell = richRow[idx];
     const rawVal = rawRow[idx];
-    
-    // ハイパーリンク取得
-    const linkUrl = richCell ? richCell.getLinkUrl() : null;
-    if (linkUrl && !processedUrls.has(linkUrl)) {
-      attachments.push({
-        'fileUrl': linkUrl,
-        'title': `Link: ${String(rawVal)}`,
-        'mimeType': 'text/html'
-      });
-      processedUrls.add(linkUrl);
-    }
-    // テキストそのものがURLの場合
+
+    // 1. テキスト値がそのままURLになっている場合 (非リンク化されているURL文字列対策)
     if (typeof rawVal === 'string' && rawVal.match(/^https?:\/\//)) {
       if (!processedUrls.has(rawVal)) {
         attachments.push({
           'fileUrl': rawVal,
-          'title': '参照リンク',
+          'title': '関連リンク',
           'mimeType': 'text/html'
         });
         processedUrls.add(rawVal);
       }
     }
+
+    // 2. RichText解析 (ハイパーリンク、部分リンク、スマートチップ)
+    if (richCell) {
+      const runs = richCell.getRuns();
+      runs.forEach(run => {
+        const url = run.getLinkUrl();
+        if (url && !processedUrls.has(url)) {
+          // スマートチップ等の場合、テキスト自体がタイトルになることが多い
+          let linkTitle = run.getText();
+          if (!linkTitle || linkTitle === url) {
+            linkTitle = '関連リンク';
+          }
+
+          attachments.push({
+            'fileUrl': url,
+            'title': linkTitle,
+            'mimeType': 'text/html' // YouTube等もこれでOK
+          });
+          processedUrls.add(url);
+        }
+      });
+    }
   });
+
   return attachments;
 }
 
-/**
- * イベントへ添付ファイルを追加 (Calendar API Advanced Service)
- */
 function updateEventAttachments(calendarId, eventId, attachments) {
   const apiEventId = eventId.replace('@google.com', '');
   try {
@@ -417,9 +377,6 @@ function updateEventAttachments(calendarId, eventId, attachments) {
   }
 }
 
-/**
- * Calendar APIが有効かチェック
- */
 function checkAdvancedService() {
   try {
     Calendar.Events.list('primary', {maxResults: 1});
