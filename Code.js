@@ -1,80 +1,68 @@
 /**
- * 汎用カレンダー同期システム (Dynamic Header Ver.)
+ * 汎用カレンダー同期システム (Active Sheet Ver.)
  *
- * 【シート構造の要件】
- * 1行目: システム定義ヘッダー (キーワードを入力)
- * 2行目: 人間用の表示ヘッダー
- * 3行目以降: データ
+ * 【使い方】
+ * 1. 同期したいシートを開いた状態で、メニュー「⚡ ポイ活管理」>「アクティブシートを同期」を実行します。
+ * 2. 1行目に必須キーワード（Title, EventId）が含まれていない場合、処理は中断されます。
  *
- * 【1行目で使用可能なキーワード (大文字小文字区別なし)】
+ * 【1行目のキーワード (大文字小文字区別なし)】
  * - Title       : [必須] イベントタイトル
- * - Date        : [必須] 終日イベントの日付 (StartDate/EndDateがない場合に使用)
- * - StartDate   : [任意] 開始日時 (指定がある場合はこちらを優先)
+ * - EventId     : [必須] ID保存用 (空列でOK)
+ * - Date        : [必須] 日付 (StartDate/EndDateがない場合に使用)
+ * - StartDate   : [任意] 開始日時
  * - EndDate     : [任意] 終了日時
- * - Description : [任意] 詳細 (複数列指定可。2行目のヘッダー名と値をセットで記述します)
+ * - Description : [任意] 詳細 (複数列可)
  * - Location    : [任意] 場所
- * - Attendees   : [任意] ゲスト (メールアドレス。カンマ区切りで複数可)
- * - Attachments : [任意] 添付ファイル (URLを含むセル)
- * - Sync        : [任意] 同期フラグ (TRUEまたはチェックボックスがONの行のみ同期)
- * - EventId     : [必須] イベントID書き戻し用
- * - EventLink   : [任意] イベントリンク書き戻し用
- *
- * 【必須設定】
- * エディタ左側の「サービス +」から「Google Calendar API (識別子: Calendar)」を追加してください。
+ * - Attendees   : [任意] ゲスト
+ * - Attachments : [任意] 添付ファイル
+ * - Sync        : [任意] 同期フラグ (TRUEのみ同期)
+ * - EventLink   : [任意] リンク書き戻し用
  */
 
 // =================================================================
 // ⚙️ 設定エリア (CONFIG)
 // =================================================================
 
+// デフォルトのカレンダーID (プロパティまたは'primary')
 const DEFAULT_CALENDAR_ID = PropertiesService.getScriptProperties().getProperty("CALENDAR_ID");
-
-const SHEET_CONFIGS = [
-  {
-    sheetName: 'キャンペーン',
-    calendarId: DEFAULT_CALENDAR_ID
-  },
-  // {
-  //   sheetName: '月次タスク',
-  //   calendarId: DEFAULT_CALENDAR_ID
-  // }
-];
 
 // =================================================================
 // 🚀 実行関数
 // =================================================================
 
-function syncAllSheets() {
+function syncActiveSheet() {
   checkAdvancedService();
   
-  let totalCreated = 0;
-  let totalUpdated = 0;
+  const sheet = SpreadsheetApp.getActiveSheet();
+  const sheetName = sheet.getName();
 
-  SHEET_CONFIGS.forEach(config => {
-    try {
-      const result = processSheetSync(config);
-      totalCreated += result.created;
-      totalUpdated += result.updated;
-    } catch (e) {
-      console.error(`シート「${config.sheetName}」の処理中にエラーが発生しました: ${e.message}`);
-    }
-  });
+  // 1. 同期対象シートかどうかの判定 (ヘッダーチェック)
+  try {
+    validateSheetHeader(sheet);
+  } catch (e) {
+    Browser.msgBox(`処理を中断しました:\\n${e.message}`);
+    return;
+  }
 
-  const msg = (totalCreated || totalUpdated)
-    ? `全同期完了\n新規: ${totalCreated}件, 更新: ${totalUpdated}件`
-    : "変更対象はありませんでした。";
-  
-  // トリガー実行時はmsgBoxを出さない
-  if (typeof Browser !== 'undefined' && Browser.msgBox) {
+  // 2. 同期実行
+  try {
+    const result = processSheetSync(sheet, DEFAULT_CALENDAR_ID);
+    
+    const msg = (result.created || result.updated)
+      ? `シート「${sheetName}」の同期完了\n新規: ${result.created}件, 更新: ${result.updated}件`
+      : `シート「${sheetName}」に変更対象はありませんでした。`;
+    
     Browser.msgBox(msg);
-  } else {
-    console.log(msg);
+
+  } catch (e) {
+    console.error(e.stack);
+    Browser.msgBox(`エラーが発生しました:\\n${e.message}`);
   }
 }
 
 function onOpen() {
-  SpreadsheetApp.getUi().createMenu('⚡ ポイ活管理')
-    .addItem('全シート カレンダー同期', 'syncAllSheets')
+  SpreadsheetApp.getUi().createMenu('⚡ カレンダーと同期')
+    .addItem('現在開いているシートを同期', 'syncActiveSheet')
     .addToUi();
 }
 
@@ -82,52 +70,46 @@ function onOpen() {
 // 🧠 コアロジック
 // =================================================================
 
-function processSheetSync(config) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(config.sheetName);
-  if (!sheet) {
-    console.warn(`シート「${config.sheetName}」が見つかりません。`);
-    return { created: 0, updated: 0 };
-  }
-
+function processSheetSync(sheet, calendarId) {
   const lastRow = sheet.getLastRow();
   const lastCol = sheet.getLastColumn();
   
-  // データは3行目から開始 (1=SysHeader, 2=HumanHeader)
+  // データ行がない場合は終了 (1=SysHeader, 2=HumanHeader, 3=Data)
   if (lastRow < 3) return { created: 0, updated: 0 };
 
   // カレンダー取得
   let calendarApp;
   try {
-    calendarApp = CalendarApp.getCalendarById(config.calendarId);
-    if (!calendarApp) throw new Error(`Calendar not found: ${config.calendarId}`);
+    calendarApp = CalendarApp.getCalendarById(calendarId);
+    if (!calendarApp) throw new Error(`Calendar not found: ${calendarId}`);
   } catch (e) {
-    console.error(e.message);
-    return { created: 0, updated: 0 };
+    throw new Error(`カレンダーの取得に失敗しました: ${e.message}`);
   }
 
-  // 1. ヘッダー情報の解析 (1行目と2行目)
+  // 1. ヘッダー解析
   const sysHeaderValues = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
   const humanHeaderValues = sheet.getRange(2, 1, 1, lastCol).getValues()[0];
   
   const map = parseHeaderMapping(sysHeaderValues);
-  validateMapping(map, config.sheetName);
+  if (map.title === null || map.eventId === null) return { created: 0, updated: 0 };
 
-  // 2. データ取得 (3行目以降)
+  // 2. データ取得
   const dataRange = sheet.getRange(3, 1, lastRow - 2, lastCol);
   const rawValues = dataRange.getValues();
-  const displayValues = dataRange.getDisplayValues(); // Description生成用
-  const richValues = dataRange.getRichTextValues();   // リンク取得用
+  const displayValues = dataRange.getDisplayValues();
+  const richValues = dataRange.getRichTextValues(); // これを使います
 
   // 書き戻し用配列の準備
+  // ★修正箇所: rawValues ではなく richValues を使用して初期化
   const outputIds = rawValues.map(row => [row[map.eventId]]);
-  const outputLinks = map.eventLink !== null ? rawValues.map(row => [row[map.eventLink]]) : [];
+  const outputLinks = map.eventLink !== null ? richValues.map(row => [row[map.eventLink]]) : [];
 
-  // ★ 添付ファイルスキャン対象のカラムを統合 (Attachments + Title + Description)
+  // 添付ファイルスキャン対象
   const attachmentTargetCols = new Set([
     ...map.attachments, 
     map.title,
     ...map.description
-  ].filter(idx => idx !== null && idx !== undefined)); // null除去
+  ].filter(idx => idx !== null && idx !== undefined));
 
   let createdCount = 0;
   let updatedCount = 0;
@@ -165,13 +147,12 @@ function processSheetSync(config) {
       useTimeEvent = false;
       eventStart = new Date(dateVal);
     } else {
-      continue; // 日付なしスキップ
+      continue;
     }
 
     try {
       // --- Description ---
-      const description = buildDescription(displayValues[i], humanHeaderValues, map.description, config.sheetName);
-      
+      const description = buildDescription(displayValues[i], humanHeaderValues, map.description, sheet.getName());
       const location = map.location !== null ? String(rowRaw[map.location]) : "";
       const guests = map.attendees !== null ? String(rowRaw[map.attendees]) : "";
 
@@ -188,13 +169,11 @@ function processSheetSync(config) {
         event.setTitle(title);
         event.setDescription(description);
         event.setLocation(location);
-        
         if (useTimeEvent) {
           event.setTime(eventStart, eventEnd);
         } else {
           event.setAllDayDate(eventStart);
         }
-
         if (guests) {
           guests.split(',').forEach(email => {
             const e = email.trim();
@@ -215,12 +194,10 @@ function processSheetSync(config) {
         isNew = true;
       }
 
-      // --- Attachments (強化版) ---
-      // Title, Description, Attachments 列すべてからリンクを抽出
+      // --- Attachments ---
       const attachments = extractAttachments(rowRaw, richValues[i], Array.from(attachmentTargetCols));
-      
       if (attachments.length > 0) {
-        updateEventAttachments(config.calendarId, eventIdToSave, attachments);
+        updateEventAttachments(calendarId, eventIdToSave, attachments);
       }
 
       // --- ID保存 ---
@@ -230,30 +207,31 @@ function processSheetSync(config) {
         if (map.eventLink !== null) {
           const apiEventId = eventIdToSave.replace('@google.com', '');
           try {
-            const apiEvent = Calendar.Events.get(config.calendarId, apiEventId);
+            const apiEvent = Calendar.Events.get(calendarId, apiEventId);
             const richLink = SpreadsheetApp.newRichTextValue()
               .setText("🔗カレンダー")
               .setLinkUrl(apiEvent.htmlLink)
               .build();
-            outputLinks[i][0] = richLink;
+            outputLinks[i][0] = richLink; // ここでオブジェクトをセット
           } catch (e) { /* ignore */ }
         }
         hasChanges = true;
       }
 
     } catch (e) {
-      console.error(`[${config.sheetName}] Row ${i+3} Error: ${e.message}`);
+      console.error(`Row ${i+3} Error: ${e.message}`);
     }
   }
 
+  // 3. 書き戻し
   if (hasChanges) {
     sheet.getRange(3, map.eventId + 1, rawValues.length, 1).setValues(outputIds);
     if (map.eventLink !== null && outputLinks.length > 0) {
+      // outputLinksの中身がすべてRichTextValueオブジェクトになったので成功します
       sheet.getRange(3, map.eventLink + 1, rawValues.length, 1).setRichTextValues(outputLinks);
     }
   }
 
-  console.log(`[${config.sheetName}] Sync Done. New:${createdCount}, Upd:${updatedCount}`);
   return { created: createdCount, updated: updatedCount };
 }
 
@@ -261,6 +239,25 @@ function processSheetSync(config) {
 // =================================================================
 // 🛠 ヘルパー関数群
 // =================================================================
+
+/**
+ * 1行目のヘッダーを読み取り、同期可能なシートか検証する
+ */
+function validateSheetHeader(sheet) {
+  const lastCol = sheet.getLastColumn();
+  if (lastCol < 1) throw new Error("列が見つかりません。");
+
+  const headerRow = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const map = parseHeaderMapping(headerRow);
+
+  const missing = [];
+  if (map.title === null) missing.push('Title');
+  if (map.eventId === null) missing.push('EventId');
+  
+  if (missing.length > 0) {
+    throw new Error(`このシートは同期用に設定されていません。\n1行目に以下の必須キーワードを入力してください: ${missing.join(', ')}`);
+  }
+}
 
 function parseHeaderMapping(headerRow) {
   const map = {
@@ -289,12 +286,6 @@ function parseHeaderMapping(headerRow) {
   return map;
 }
 
-function validateMapping(map, sheetName) {
-  if (map.title === null || map.eventId === null) {
-    throw new Error(`シート[${sheetName}]: 必須ヘッダー(Title, EventId)が不足しています。`);
-  }
-}
-
 function isValidDate(d) {
   return d instanceof Date && !isNaN(d.getTime());
 }
@@ -311,55 +302,38 @@ function buildDescription(displayRow, humanHeaders, colIndexes, sheetName) {
   return lines.join('\n');
 }
 
-/**
- * 強化された添付ファイル抽出関数
- * getRuns() を使用して、セル内の一部分だけのリンクやスマートチップを検出します。
- */
 function extractAttachments(rawRow, richRow, colIndexes) {
   const attachments = [];
-  const processedUrls = new Set(); // 重複URL防止用
+  const processedUrls = new Set();
 
   colIndexes.forEach(idx => {
     if (idx < 0) return;
-
     const richCell = richRow[idx];
     const rawVal = rawRow[idx];
 
-    // 1. テキスト値がそのままURLになっている場合 (非リンク化されているURL文字列対策)
+    // 直URL文字列
     if (typeof rawVal === 'string' && rawVal.match(/^https?:\/\//)) {
       if (!processedUrls.has(rawVal)) {
-        attachments.push({
-          'fileUrl': rawVal,
-          'title': '関連リンク',
-          'mimeType': 'text/html'
-        });
+        attachments.push({ 'fileUrl': rawVal, 'title': '関連リンク', 'mimeType': 'text/html' });
         processedUrls.add(rawVal);
       }
     }
 
-    // 2. RichText解析 (ハイパーリンク、部分リンク、スマートチップ)
+    // RichText解析 (ハイパーリンク、部分リンク、スマートチップ)
     if (richCell) {
       const runs = richCell.getRuns();
       runs.forEach(run => {
         const url = run.getLinkUrl();
         if (url && !processedUrls.has(url)) {
-          // スマートチップ等の場合、テキスト自体がタイトルになることが多い
           let linkTitle = run.getText();
-          if (!linkTitle || linkTitle === url) {
-            linkTitle = '関連リンク';
-          }
-
-          attachments.push({
-            'fileUrl': url,
-            'title': linkTitle,
-            'mimeType': 'text/html' // YouTube等もこれでOK
-          });
+          if (!linkTitle || linkTitle === url) linkTitle = '関連リンク';
+          
+          attachments.push({ 'fileUrl': url, 'title': linkTitle, 'mimeType': 'text/html' });
           processedUrls.add(url);
         }
       });
     }
   });
-
   return attachments;
 }
 
